@@ -6,7 +6,7 @@ import os
 sys.stdout.reconfigure(encoding="utf-8")
 
 # Define the API URL for December 2024 Patch Tuesday release
-url = "https://api.msrc.microsoft.com/cvrf/v3.0/cvrf/2026-Jul"
+url = "https://api.msrc.microsoft.com/cvrf/v3.0/cvrf/2026-Aug"
 
 # Define headers (if authentication is required, include tokens or API keys here)
 headers = {
@@ -14,7 +14,7 @@ headers = {
 }
 
 # Target release date
-target_date = "2026-07-14"
+target_date = "2026-08-11"
 
 # Where to write the generated report files
 output_dir = os.path.dirname(os.path.abspath(__file__))
@@ -75,6 +75,13 @@ try:
                     break
 
         if release_date != target_date:
+            continue
+
+        # CNA (CVE Numbering Authority) - only include CVEs assigned by Microsoft,
+        # since other CNAs' CVEs don't have a corresponding MSRC vulnerability page
+        cna_elem = vuln.find(".//vuln:Notes/vuln:Note[@Type='CNA']", namespaces=namespaces)
+        cna = "".join(cna_elem.itertext()).strip() if cna_elem is not None else "Unknown"
+        if cna != "Microsoft":
             continue
 
         # CVE ID
