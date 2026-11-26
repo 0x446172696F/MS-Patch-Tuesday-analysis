@@ -3,10 +3,30 @@ import xml.etree.ElementTree as ET
 import csv
 import sys
 import os
+import re
 sys.stdout.reconfigure(encoding="utf-8")
 
+
+def split_faq(faq_html):
+    """Split an MSRC FAQ note (HTML like <p><strong>Question</strong></p><p>Answer</p>)
+    into a list of (question, answer_html) pairs. Text without a bold question
+    is returned with an empty question."""
+    question_re = re.compile(r"<p>\s*<strong>(.*?)</strong>\s*</p>", re.S)
+    items = []
+    matches = list(question_re.finditer(faq_html))
+    leading = faq_html[:matches[0].start()].strip() if matches else faq_html.strip()
+    if leading:
+        items.append(("", leading))
+    for i, match in enumerate(matches):
+        question = re.sub(r"<[^>]+>", "", match.group(1))
+        question = " ".join(question.split())
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(faq_html)
+        answer = faq_html[match.end():end].strip()
+        items.append((question, answer))
+    return items
+
 # Define the API URL for December 2024 Patch Tuesday release
-url = "https://api.msrc.microsoft.com/cvrf/v3.0/cvrf/2026-Aug"
+url = "https://api.msrc.microsoft.com/cvrf/v3.0/cvrf/2026-Nov"
 
 # Define headers (if authentication is required, include tokens or API keys here)
 headers = {
@@ -14,7 +34,7 @@ headers = {
 }
 
 # Target release date
-target_date = "2026-08-11"
+target_date = "2026-11-10"
 
 # Where to write the generated report files
 output_dir = os.path.dirname(os.path.abspath(__file__))
@@ -124,6 +144,10 @@ try:
             "".join(note.itertext()).strip()
             for note in faq_notes
         ) if faq_notes else "No FAQ available"
+        # The same FAQ split into (question, answer) pairs, used to merge FAQs of grouped CVEs
+        faq_items = []
+        for note in faq_notes:
+            faq_items.extend(split_faq("".join(note.itertext()).strip()))
 
         # Executive Summary (the vulnerability's "Description" note, not always present)
         exec_summary_notes = vuln.findall(".//vuln:Notes/vuln:Note[@Type='Description']", namespaces=namespaces)
@@ -159,6 +183,7 @@ try:
             "severity": severity,
             "cvss_score": cvss_score,
             "faq": faq,
+            "faq_items": faq_items,
             "executive_summary": executive_summary,
             "cwe_id": cwe_id,
             "cwe_description": cwe_description,
@@ -330,6 +355,21 @@ try:
         tbody tr:hover { background: #eef3fd; }
         .table-wrap { overflow-x: auto; }
         hr.sep { border: none; border-top: 1px solid var(--border); margin: 18px 0; }
+        .muted { color: var(--muted); font-weight: normal; font-size: 12px; }
+        .cve-tags {
+            display: inline-block;
+            font-size: 12px;
+            color: var(--accent);
+            font-weight: 600;
+        }
+        details.cve-tags summary { cursor: pointer; }
+        details.cve-tags[open] { display: block; font-weight: normal; }
+        .cwe-line { margin: 2px 0; }
+        ul.variants { margin: 4px 0; padding-left: 20px; }
+        ul.variants li { margin: 4px 0; }
+        .variant-text p { margin: 2px 0; }
+        .faq p.faq-q { margin: 10px 0 2px 0; }
+        .faq-a > p { margin: 2px 0; }
     """)
     html_parts.append("</style></head><body><div class='container'>")
     html_parts.append(f"<h1>Vulnerabilities with release date {target_date}</h1>")
@@ -344,15 +384,102 @@ try:
     html_parts.append(f"<div class='stat'><div class='value'>{len(sorted_vulnerabilities)}</div><div class='label'>Matching selection criteria</div></div>")
     html_parts.append("</div>")
 
-    html_parts.append("<h2>Short summary</h2>")
+    # Group similar CVEs (same title AND same CVSS score) for the short summary.
+    # Groups keep the order of their highest-priority member, since
+    # sorted_vulnerabilities is already sorted by priority.
+    grouped_vulnerabilities = {}
     for vuln in sorted_vulnerabilities:
-        html_parts.append(f"<div class='vuln-card {severity_class(vuln['severity'])}'>")
-        html_parts.append(f"<h3 class='vuln-title'>{vuln['cve']} ({vuln['cvss_score']}) - {vuln['title']}</h3>")
-        html_parts.append(f"<div class='meta'><span class='field-label'>Publicly disclosed:</span> {disclosed_badge(vuln['publicly_disclosed'])} &nbsp; <span class='field-label'>Exploitation status:</span> {status_badge(vuln['latest_status'])}</div>")
-        html_parts.append(f"<div class='meta'>{vuln['cwe_id']}: {vuln['cwe_description']}</div>")
-        if vuln['executive_summary']:
-            html_parts.append(f"<div class='meta'><span class='field-label'>Executive Summary:</span> {vuln['executive_summary']}</div>")
-        html_parts.append(f"<div class='meta'>{vuln['faq']}</div>")
+        key = (vuln["title"], vuln["cvss_score"])
+        grouped_vulnerabilities.setdefault(key, []).append(vuln)
+
+    def unique(values):
+        # De-duplicate while preserving order
+        return list(dict.fromkeys(values))
+
+    def group_badges(group, field, badge_fn):
+        # Badge for the value most CVEs in the group share, followed by
+        # only the CVEs that have a different value
+        values = [v[field] for v in group]
+        most_common = max(unique(values), key=values.count)
+        exceptions = [f"{v['cve']}: {badge_fn(v[field])}" for v in group if v[field] != most_common]
+        return ", ".join([badge_fn(most_common)] + exceptions)
+
+    def variants(pairs):
+        # pairs: iterable of (value, cve) -> {value: [cves]} in order of first appearance
+        result = {}
+        for value, cve in pairs:
+            if value and cve not in result.setdefault(value, []):
+                result[value].append(cve)
+        return result
+
+    def cve_tags(cves, group_size):
+        # Which CVEs a value applies to; long lists are collapsed
+        if len(cves) <= 4:
+            return f"<span class='cve-tags'>{', '.join(cves)}</span>"
+        return (f"<details class='cve-tags'><summary>{len(cves)} of {group_size} CVEs</summary>"
+                f"{', '.join(cves)}</details>")
+
+    def render_variants(mapping, group_size, inline=False):
+        # Shared by every CVE in the group -> show it once, without CVE labels
+        if len(mapping) == 1 and len(next(iter(mapping.values()))) == group_size:
+            return next(iter(mapping))
+        items = "".join(
+            f"<li>{cve_tags(cves, group_size)} {value}</li>" if inline
+            else f"<li>{cve_tags(cves, group_size)}<div class='variant-text'>{value}</div></li>"
+            for value, cves in mapping.items()
+        )
+        return f"<ul class='variants'>{items}</ul>"
+
+    html_parts.append("<h2>Short summary</h2>")
+    for (title, cvss_score), group in grouped_vulnerabilities.items():
+        size = len(group)
+        cves = ", ".join(v["cve"] for v in group)
+        # Colour the card by the most severe member of the group
+        severity_order = {"Critical": 0, "Important": 1, "Moderate": 2, "Low": 3}
+        group_severity = min((v["severity"] for v in group), key=lambda s: severity_order.get(s, 99))
+
+        html_parts.append(f"<div class='vuln-card {severity_class(group_severity)}'>")
+        html_parts.append(f"<h3 class='vuln-title'>{cves} ({cvss_score}) - {title}</h3>")
+        html_parts.append(f"<div class='meta'><span class='field-label'>Publicly disclosed:</span> {group_badges(group, 'publicly_disclosed', disclosed_badge)} &nbsp; <span class='field-label'>Exploitation status:</span> {group_badges(group, 'latest_status', status_badge)}</div>")
+
+        if size == 1:
+            # Single CVE: same layout as before
+            vuln = group[0]
+            html_parts.append(f"<div class='meta'>{vuln['cwe_id']}: {vuln['cwe_description']}</div>")
+            if vuln['executive_summary']:
+                html_parts.append(f"<div class='meta'><span class='field-label'>Executive Summary:</span> {vuln['executive_summary']}</div>")
+            html_parts.append(f"<div class='meta'>{vuln['faq']}</div>")
+            html_parts.append("</div>")
+            continue
+
+        # CWEs, one per line, each with the CVEs it applies to
+        cwes = variants((f"{v['cwe_id']}: {v['cwe_description']}", v["cve"]) for v in group)
+        if len(cwes) == 1:
+            html_parts.append(f"<div class='meta'>{next(iter(cwes))}</div>")
+        else:
+            lines = "".join(f"<div class='cwe-line'>{cwe} {cve_tags(c, size)}</div>" for cwe, c in cwes.items())
+            html_parts.append(f"<div class='meta'>{lines}</div>")
+
+        # Executive summaries: shown once if identical, otherwise per CVE
+        summaries = variants((v["executive_summary"], v["cve"]) for v in group)
+        if summaries:
+            html_parts.append(f"<div class='meta'><span class='field-label'>Executive Summary:</span> {render_variants(summaries, size, inline=True)}</div>")
+
+        # FAQ merged per question: each question once, answers grouped by the CVEs that give them
+        questions = {}
+        for v in group:
+            for question, answer in v["faq_items"]:
+                questions.setdefault(question, []).append((answer, v["cve"]))
+        if questions:
+            html_parts.append("<div class='meta faq'>")
+            for question, pairs in questions.items():
+                answers = variants(pairs)
+                answered_by = {cve for c in answers.values() for cve in c}
+                if question:
+                    note = "" if len(answered_by) == size else f" <span class='muted'>(only {len(answered_by)} of {size} CVEs)</span>"
+                    html_parts.append(f"<p class='faq-q'><strong>{question}</strong>{note}</p>")
+                html_parts.append(f"<div class='faq-a'>{render_variants(answers, size)}</div>")
+            html_parts.append("</div>")
         html_parts.append("</div>")
 
     html_parts.append("<h2>Summary</h2>")
